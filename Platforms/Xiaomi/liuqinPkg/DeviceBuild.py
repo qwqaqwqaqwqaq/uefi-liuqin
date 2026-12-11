@@ -165,6 +165,22 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         return 0
 
     def PlatformPreBuild (self):
+        # On HyperOS 3/4 (OS3.0.7.0+) ABL/TZ, SPMI channel 0x217 (slave 0, periph 0x08 PON_PBS)
+        # is XPU-locked before fastboot boot, causing a synchronous external abort at 0x0C717008
+        # when pong's PmicDxeLa executes pm_comm_write_byte(0, 0x0871, 0x09) at 0x12f30.
+        # Stock liuqin V14.0.9.0 PmicDxe omits this write, and pong discards its return value.
+        pmic = Path(CommonPlatform.WorkspaceRoot) / "Binaries/pong/QcomPkg/Drivers/PmicDxe/PmicDxeLa.efi"
+        if pmic.is_file():
+            data = bytearray(pmic.read_bytes())
+            off = 0x12f24
+            old = bytes.fromhex("210e815222018052e0031f2a08d5ff97")
+            new = bytes.fromhex("210e815222018052e0031f2a1f2003d5")
+            if data[off:off + 16] == old:
+                data[off:off + 16] = new
+                pmic.write_bytes(data)
+                logging.info("Patched pong PmicDxeLa.efi: NOPed 0x0871 SPMI write at 0x12f30")
+            elif data[off:off + 16] == new:
+                logging.info("pong PmicDxeLa.efi already patched at 0x12f30")
         return 0
 
     def PlatformPostBuild (self):

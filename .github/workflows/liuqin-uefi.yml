@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/import-liuqin-binaries.py --uefi-elf "${RUNNER_TEMP}/stock/uefi.img"
-          sed -i 's/^\(  BINARIES_DEVICE *= *\)pong$/\1liuqin/' Platforms/Xiaomi/liuqinPkg/liuqin.dsc
+          sed -i 's/^\(  BINARIES_DEVICE *= *\)pong\r\?$/\1liuqin/' Platforms/Xiaomi/liuqinPkg/liuqin.dsc
           grep -n 'BINARIES_DEVICE  ' Platforms/Xiaomi/liuqinPkg/liuqin.dsc
       - name: build
         working-directory: uefi-liuqin
