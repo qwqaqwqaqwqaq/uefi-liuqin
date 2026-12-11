@@ -1,0 +1,177 @@
+name: prepare stock-V14.0.9.0.TMYCNXM
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "Optional override URL for miui_LIUQIN_V14.0.9.0.TMYCNXM_2590719354_13.0.zip"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  extract-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARTIFACT_PASSWORD: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: validate password
+        run: |
+          if [ "${#ARTIFACT_PASSWORD}" -lt 12 ]; then
+            echo "::error::Set LIUQIN_ARTIFACT_PASSWORD (12+ chars) first"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full erofs-utils e2fsprogs python3-zstandard mtools
+      - name: fetch V14.0.9.0 partitions
+        run: |
+          set -euo pipefail
+          URLS=(
+            "${{ inputs.ota_url }}"
+            "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/V14.0.9.0.TMYCNXM/miui_LIUQIN_V14.0.9.0.TMYCNXM_2590719354_13.0.zip"
+            "https://cdnorg.d.miui.com/V14.0.9.0.TMYCNXM/miui_LIUQIN_V14.0.9.0.TMYCNXM_2590719354_13.0.zip"
+          )
+          ok=0
+          for u in "${URLS[@]}"; do
+            [ -n "$u" ] || continue
+            echo "Trying $u"
+            if python3 scripts/fetch-liuqin-stock.py \
+                --package "$u" \
+                --out "${RUNNER_TEMP}/raw-parts" \
+                --partition vendor_boot \
+                --partition uefi \
+                --partition dtbo \
+                --partition modem \
+                --partition vendor \
+                --partition vendor_dlkm; then
+              ok=1
+              break
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::Failed to fetch partitions from all URLs"; exit 1; }
+          ls -lh "${RUNNER_TEMP}/raw-parts"
+      - name: extract firmware files and build manifest
+        run: |
+          set -euo pipefail
+          RAW="${RUNNER_TEMP}/raw-parts"
+          MNT="${RUNNER_TEMP}/mnt"
+          STAGED="${RUNNER_TEMP}/stock"
+          mkdir -p "$MNT/modem" "$MNT/vendor" "$MNT/vendor_dlkm" "$STAGED/touch" "$STAGED/fw/gpu" "$STAGED/fw/wlan" "$STAGED/fw/adsp"
+
+          extract_part() {
+            local img="$1" dst="$2"
+            if sudo mount -o loop,ro "$img" "$dst" 2>/dev/null; then
+              echo "mounted $img -> $dst"
+              return 0
+            fi
+            if command -v extract.erofs >/dev/null && extract.erofs -i "$img" -o "$dst" -x 2>/dev/null; then
+              echo "erofs extracted $img -> $dst"
+              return 0
+            fi
+            if 7z x -y "-o$dst" "$img" >/dev/null 2>&1; then
+              echo "7z extracted $img -> $dst"
+              return 0
+            fi
+            if command -v debugfs >/dev/null; then
+              debugfs -R "rdump / $dst" "$img" >/dev/null 2>&1 && { echo "debugfs extracted $img -> $dst"; return 0; }
+            fi
+            echo "failed to unpack $img"
+            return 1
+          }
+
+          extract_part "$RAW/modem.img" "$MNT/modem"
+          extract_part "$RAW/vendor.img" "$MNT/vendor"
+          extract_part "$RAW/vendor_dlkm.img" "$MNT/vendor_dlkm"
+
+          cp "$RAW/liuqin-cape.dtb" "$STAGED/liuqin-cape.dtb"
+          cp "$RAW/uefi.img" "$STAGED/uefi.img"
+          cp "$RAW/dtbo.img" "$STAGED/dtbo.img"
+
+          python3 - "$MNT" "$STAGED" <<'PY'
+          import hashlib, json, os, re, shutil, sys
+          from pathlib import Path
+
+          mnt = Path(sys.argv[1])
+          staged = Path(sys.argv[2])
+
+          index = {}
+          for root in (mnt / "modem", mnt / "vendor", mnt / "vendor_dlkm"):
+              for p in sorted(root.rglob("*")):
+                  if p.is_file() and not p.is_symlink():
+                      index.setdefault(p.name, []).append(p)
+
+          def pick_one(name):
+              hits = index.get(name, [])
+              if not hits:
+                  raise SystemExit(f"missing required file: {name}")
+              # Prefer identical duplicates or first match
+              return hits[0]
+
+          # Touch firmware
+          for name in ("novatek_nt36532_m81_fw_csot.bin", "novatek_nt36532_m81_fw_tm.bin"):
+              if name in index:
+                  shutil.copy2(pick_one(name), staged / "touch" / name)
+          if not any((staged / "touch").iterdir()):
+              raise SystemExit("no novatek_nt36532_m81_fw_*.bin found")
+
+          # GPU firmware
+          for name in ("gmu_gen70000.bin", "a730_sqe.fw", "a730_zap.mdt", "a730_zap.b01", "a730_zap.b02"):
+              shutil.copy2(pick_one(name), staged / "fw/gpu" / name)
+          for fname, hits in sorted(index.items()):
+              if re.fullmatch(r"a730_zap\.b\d\d", fname) and not (staged / "fw/gpu" / fname).exists():
+                  shutil.copy2(hits[0], staged / "fw/gpu" / fname)
+
+          # WLAN firmware + calibration
+          for name in ("amss.bin", "amss20.bin", "m3.bin", "regdb.bin", "bd_m81gf.elf"):
+              shutil.copy2(pick_one(name), staged / "fw/wlan" / name)
+          bd_sha = hashlib.sha256((staged / "fw/wlan/bd_m81gf.elf").read_bytes()).hexdigest()
+          want_bd = "aa8ae92d781e09db8cffa960b00c9606e4bb65d9c7a89f9b32df1bd24aee8573"
+          if bd_sha != want_bd:
+              raise SystemExit(f"bd_m81gf.elf sha256 mismatch: {bd_sha} != {want_bd}")
+
+          # ADSP split firmware
+          shutil.copy2(pick_one("adsp.mdt"), staged / "fw/adsp/adsp.mdt")
+          for fname, hits in sorted(index.items()):
+              if re.fullmatch(r"adsp\.b\d\d", fname):
+                  shutil.copy2(hits[0], staged / "fw/adsp" / fname)
+
+          files = {}
+          for p in sorted(staged.rglob("*")):
+              if p.is_file():
+                  rel = p.relative_to(staged).as_posix()
+                  data = p.read_bytes()
+                  files[rel] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+          manifest = {"build": "V14.0.9.0.TMYCNXM", "files": files}
+          (staged / "stock-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Staged {len(files)} files into {staged}")
+          for k in sorted(files):
+              print(f"  {k}: {files[k]['bytes']} B")
+          PY
+
+          sudo umount "$MNT/modem" 2>/dev/null || true
+          sudo umount "$MNT/vendor" 2>/dev/null || true
+          sudo umount "$MNT/vendor_dlkm" 2>/dev/null || true
+      - name: encrypt and publish release
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/liuqin-stock-V14.0.9.0.TMYCNXM.7z"
+          ( cd "${RUNNER_TEMP}/stock" && 7z a -t7z -mx=9 -mhe=on "-p${ARTIFACT_PASSWORD}" "$OUT" . > /dev/null )
+          7z t "-p${ARTIFACT_PASSWORD}" "$OUT" | tail -n 5
+          ls -lh "$OUT"
+          if gh release view stock-V14.0.9.0.TMYCNXM -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload stock-V14.0.9.0.TMYCNXM "$OUT" --clobber -R "${GITHUB_REPOSITORY}"
+          else
+            gh release create stock-V14.0.9.0.TMYCNXM "$OUT" \
+              --target "${GITHUB_REF_NAME}" \
+              --title "Encrypted stock inputs, liuqin V14.0.9.0.TMYCNXM" \
+              --notes "AES-256 encrypted stock inputs extracted from official V14.0.9.0.TMYCNXM OTA." \
+              -R "${GITHUB_REPOSITORY}"
+          fi
